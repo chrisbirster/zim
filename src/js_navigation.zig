@@ -189,8 +189,11 @@ pub fn navigate(editor: anytype, hover: bool) !bool {
     }
     const stat = dir.statFile(editor.io, imp.file, .{ .follow_symlinks = false }) catch return false;
     if (stat.kind != .file or stat.size > max_bytes) return false;
-    const file = dir.openFile(editor.io, imp.file, .{ .follow_symlinks = false }) catch return false;
+    var file = dir.openFile(editor.io, imp.file, .{ .follow_symlinks = false }) catch return false;
     defer file.close(editor.io);
+    // Zig 0.16 opens Windows no-follow handles asynchronously but reports
+    // them as synchronous. Use the reader that waits for pending I/O.
+    if (@import("builtin").os.tag == .windows) file.flags.nonblocking = true;
     var reader = file.reader(editor.io, &.{});
     const bytes = reader.interface.allocRemaining(editor.allocator, .limited(max_bytes)) catch return false;
     defer editor.allocator.free(bytes);
