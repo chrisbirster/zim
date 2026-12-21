@@ -6,6 +6,8 @@ test {
     _ = @import("workspace.zig");
     _ = @import("cli.zig");
     _ = @import("editor.zig");
+    _ = @import("js_navigation.zig");
+    _ = @import("search.zig");
     _ = @import("pins.zig");
     _ = @import("extmarks.zig");
     _ = @import("plugin_ui.zig");

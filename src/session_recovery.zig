@@ -38,6 +38,7 @@ const PersistedTab = struct {
 const PersistedState = struct {
     version: u32 = format_version,
     dirty: bool,
+    working_directory: ?[]const u8 = null,
     project_root: ?[]const u8 = null,
     active_tab_index: usize,
     buffers: []const PersistedBuffer,
@@ -96,7 +97,10 @@ pub fn encode(allocator: std.mem.Allocator, editor: *const editor_module.Editor,
         };
     }
 
+    var cwd: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.process.currentPath(editor.io, &cwd);
     return std.json.Stringify.valueAlloc(allocator, PersistedState{
+        .working_directory = cwd[0..cwd_len],
         .dirty = dirty,
         .project_root = editor.project_root,
         .active_tab_index = editor.active_tab_index,
@@ -163,6 +167,13 @@ pub fn restoreBytes(allocator: std.mem.Allocator, editor: *editor_module.Editor,
     const state = parsed.value;
     if (state.version != format_version) return error.UnsupportedSessionFormat;
     try validate(state);
+    // Never resolve a saved relative path against a different project.
+    // Older v1 snapshots did not record the launch directory.
+    if (state.working_directory) |expected| {
+        var cwd: [std.fs.max_path_bytes]u8 = undefined;
+        const actual = cwd[0..try std.process.currentPath(editor.io, &cwd)];
+        if (!std.mem.eql(u8, expected, actual)) return false;
+    }
 
     var new_buffers: std.ArrayList(editor_module.Buffer) = .empty;
     errdefer {
@@ -226,6 +237,7 @@ pub fn restoreBytes(allocator: std.mem.Allocator, editor: *editor_module.Editor,
     editor.tabs = new_tabs;
     editor.project_root = new_project_root;
     editor.active_tab_index = state.active_tab_index;
+    editor.alternate_buffer = null;
     editor.next_buffer_id = nextBufferId(editor.buffers.items);
     editor.next_window_id = nextWindowId(editor.windows.items);
     editor.next_tab_id = nextTabId(editor.tabs.items);
@@ -332,5 +344,23 @@ test "invalid session is rejected before mutating editor" {
     try editor.setText("keep");
     const invalid = "{\"version\":1,\"dirty\":true,\"project_root\":null,\"active_tab_index\":0,\"buffers\":[],\"windows\":[],\"tabs\":[]}";
     try std.testing.expectError(error.InvalidSession, restoreBytes(std.testing.allocator, &editor, invalid));
+    try std.testing.expectEqualStrings("keep", editor.text());
+}
+
+test "a session from another working directory leaves the new project alone" {
+    const allocator = std.testing.allocator;
+    var editor = try editor_module.Editor.init(allocator, std.testing.io, "note.md");
+    defer editor.deinit();
+    const original = try encode(allocator, &editor, false);
+    defer allocator.free(original);
+    const parsed = try std.json.parseFromSlice(PersistedState, allocator, original, .{});
+    defer parsed.deinit();
+    var saved = parsed.value;
+    try std.testing.expect(saved.working_directory != null);
+    saved.working_directory = "another-workspace";
+    const foreign = try std.json.Stringify.valueAlloc(allocator, saved, .{});
+    defer allocator.free(foreign);
+    try editor.setText("keep");
+    try std.testing.expect(!try restoreBytes(allocator, &editor, foreign));
     try std.testing.expectEqualStrings("keep", editor.text());
 }

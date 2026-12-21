@@ -31,17 +31,14 @@ import {
 const host = new HondoHost(new NativeMutationBridge());
 const restoreHost = installHost(host);
 const [mode, setMode] = createSignal('NORMAL');
-const [line, setLine] = createSignal(1);
-const [column, setColumn] = createSignal(1);
+const [windows, setWindows] = createSignal(1);
+const [branch, setBranch] = createSignal('');
 const [modified, setModified] = createSignal(false);
 const [path, setPath] = createSignal('[No Name]');
 const [project, setProject] = createSignal('.');
 const [status, setStatus] = createSignal('');
 const [commandOpen, setCommandOpen] = createSignal(false);
 const [commandText, setCommandText] = createSignal('');
-const [buffers, setBuffers] = createSignal(1);
-const [windows, setWindows] = createSignal(1);
-const [tabs, setTabs] = createSignal(1);
 const [diagnostics, setDiagnostics] = createSignal(0);
 const [symbols, setSymbols] = createSignal(0);
 const [references, setReferences] = createSignal(0);
@@ -113,17 +110,14 @@ function onNativeState(event: HondoNodeEvent): void {
   const value = payloadObject(event.payload);
   if (!value) return;
   if (typeof value.mode === 'string') setMode(value.mode);
-  if (typeof value.line === 'number') setLine(value.line);
-  if (typeof value.column === 'number') setColumn(value.column);
+  if (typeof value.windows === 'number') setWindows(value.windows);
+  if (typeof value.branch === 'string') setBranch(value.branch);
   if (typeof value.modified === 'boolean') setModified(value.modified);
   if (typeof value.path === 'string') setPath(value.path);
   if (typeof value.project === 'string') setProject(value.project);
   if (typeof value.status === 'string') setStatus(value.status);
   if (typeof value.commandOpen === 'boolean') setCommandOpen(value.commandOpen);
   if (typeof value.commandText === 'string') setCommandText(value.commandText);
-  if (typeof value.buffers === 'number') setBuffers(value.buffers);
-  if (typeof value.windows === 'number') setWindows(value.windows);
-  if (typeof value.tabs === 'number') setTabs(value.tabs);
   if (typeof value.diagnostics === 'number') setDiagnostics(value.diagnostics);
   if (typeof value.symbols === 'number') setSymbols(value.symbols);
   if (typeof value.references === 'number') setReferences(value.references);
@@ -138,7 +132,7 @@ function onNativeState(event: HondoNodeEvent): void {
   if (typeof value.terminalWidth === 'number') setTerminalWidth(value.terminalWidth);
   if (typeof value.terminalHeight === 'number') setTerminalHeight(value.terminalHeight);
   if (value.treeOpenedFile === true || value.treeClose === true) {
-    setTreeOpen(false);
+    if (value.treeClose === true) setTreeOpen(false);
     setFocusZone('editor');
     flush();
     editorRef?.focus();
@@ -180,14 +174,21 @@ const contextTabs = contextNames.map((name, index) =>
   }),
 );
 
+function treeWidth(): number {
+  return Math.max(12, Math.min(40, Math.floor(terminalWidth() * 0.26)));
+}
+
+// Keep the native view alive while hidden so expanded directories and the
+// hidden-file preference survive closing the explorer for focused writing.
 const projectTreePanel = Column({
   get style() {
     return {
-      width: terminalWidth() < 90 ? 28 : 34,
-      minWidth: terminalWidth() < 90 ? 28 : 34,
+      width: treeOpen() ? treeWidth() : 0,
+      minWidth: treeOpen() ? treeWidth() : 0,
+      maxWidth: treeOpen() ? treeWidth() : 0,
       minHeight: 1,
       background: '#171722',
-      paddingX: 1,
+      paddingX: treeOpen() ? 1 : 0,
       clip: true,
     };
   },
@@ -201,17 +202,17 @@ const projectTreePanel = Column({
       get nativeProps() {
         return { role: 'project-tree', refreshNonce: treeRefreshNonce() };
       },
-      autoFocus: true,
+      autoFocus: false,
       ref: handle => {
         treeRef = handle;
       },
       onFocusIn: () => setFocusZone('tree'),
       onNativeState,
-      style: { grow: 1, minHeight: 1, background: '#171722' },
+      style: { basis: 0, grow: 1, minHeight: 1, background: '#171722' },
     }),
     Text({
       style: { dim: true },
-      children: '<leader>e close · j/k move · Enter open',
+      children: 'a add · H hidden · Enter open',
     }),
   ],
 });
@@ -220,8 +221,9 @@ const editorPanel = Column({
   get style() {
     return {
       grow: 1,
-      minWidth: 24,
-      maxWidth: treeOpen() ? 120 : (zenMode() ? 104 : 116),
+      basis: 0,
+      minWidth: 1,
+      maxWidth: zenMode() ? 100 : 116,
       minHeight: 1,
       background: '#080b10',
     };
@@ -236,7 +238,7 @@ const editorPanel = Column({
       },
       onFocusIn: () => setFocusZone('editor'),
       onNativeState,
-      style: { grow: 1, minHeight: 1, background: '#080b10' },
+      style: { basis: 0, grow: 1, minHeight: 1, background: '#080b10' },
     }),
   ],
 });
@@ -355,7 +357,7 @@ const nativePopup = Popup({
   children: Column({
     children: [
       Text({ style: { bold: true, foreground: 'bright-cyan' }, children: () => nativePopupTitle() || nativePopupKind().toUpperCase() }),
-      Text({ style: { dim: true }, children: () => nativePopupKind() === 'completion' ? 'j/k select · Enter accept · Esc close' : 'j/k select · Enter choose · Esc close' }),
+      Text({ style: { dim: true }, children: () => nativePopupKind() === 'hover' ? 'Esc or move to dismiss' : nativePopupKind() === 'completion' ? 'j/k select · Enter accept · Esc close' : 'j/k select · Enter choose · Esc close' }),
       () => nativePopupItems().map((item, index) =>
         Text({
           get style() {
@@ -419,7 +421,9 @@ globals.__zimToggleZen = () => {
 
 const disposeRender = render(() =>
   Column({
-    style: { minWidth: 1, minHeight: 1, background: '#080b10' },
+    get style() {
+      return { width: terminalWidth(), height: terminalHeight(), background: '#080b10' };
+    },
     children: [
       dashboard,
       nativePopup,
@@ -443,15 +447,21 @@ const disposeRender = render(() =>
         ],
       }),
       Row({
-        style: {
-          grow: 1,
-          minHeight: 1,
-          gap: 1,
-          justify: 'center',
-          background: '#080b10',
+        get style() {
+          const gap = treeOpen() ? 1 : 0;
+          // Let the explorer occupy the left margin first. Keep the text
+          // column fixed on wide terminals, then shrink it as needed.
+          const left = treeOpen() ? treeWidth() + gap : 0;
+          const margin = Math.max(0, Math.floor((terminalWidth() - 100) / 2));
+          return {
+            basis: 0, grow: 1, minHeight: 1, gap,
+            justify: zenMode() ? 'start' as const : 'center' as const,
+            paddingLeft: zenMode() ? Math.max(0, margin - left) : 0,
+            background: '#080b10',
+          };
         },
         children: [
-          () => (treeOpen() ? projectTreePanel : null),
+          projectTreePanel,
           editorPanel,
           () => (!zenMode() && terminalWidth() >= 105 ? contextPanel : null),
         ],
@@ -477,22 +487,20 @@ const disposeRender = render(() =>
           }),
           Text({
             style: { foreground: 'bright-cyan' },
-            children: () => ` ${projectLabel()} `,
+            children: () => ` ${branch() || projectLabel().split(/[\\/]/).filter(Boolean).pop() || '.'} `,
           }),
           Text({
-            style: { foreground: 'bright-yellow' },
-            children: () => (modified() ? '[+] ' : ''),
+            style: { foreground: 'bright-white' },
+            children: () => path() === '[No Name]' ? '' : ` ${path().split(/[\\/]/).pop()} `,
           }),
           Text({
-            style: { dim: true },
+            style: { dim: true, shrink: 1 },
             children: () => (status() ? `${status()} ` : ''),
           }),
           Spacer({ grow: 1 }),
-          Text({
-            style: { dim: true },
-            children: () => `B${buffers()} W${windows()} T${tabs()} `,
-          }),
-          Text({ children: () => `Ln ${line()}, Col ${column()} ` }),
+          Text({ style: { dim: true }, children: () => windows() > 1 ? `W${windows()} ` : '' }),
+          // The native renderer paints the live filetype, dirty flag and cursor.
+          Text({ children: '                            ' }),
         ],
       }),
     ],

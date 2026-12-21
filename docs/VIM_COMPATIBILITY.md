@@ -39,7 +39,7 @@ The actual terminal UI must visibly render `:<text>` while entering Ex commands.
 
 `<Space>e` is a global toggle. The project tree is hierarchical, tracks expanded/collapsed directories, navigates only visible nodes with `j/k`, expands with `Enter`/right/`l`, collapses or selects the parent with left/`h`, and returns focus to the editor with `Esc` or `<Space>e`.
 
-Tree input routing is owned by the Zig TUI while the explorer is open. Hondo focus remains a presentation concern rather than the correctness mechanism for `Enter`, `j/k`, `h/l`, and arrow-key behavior. Global commands such as `<Space>e` and `:` are intercepted before tree dispatch so they remain reachable from tree focus.
+Enter opens a file with the tree still visible. Use `Ctrl-W h` and `Ctrl-W l` to move between the tree and the editor. The Zig TUI routes tree keys while the explorer has focus. Hondo focus remains a presentation concern rather than the correctness mechanism for `Enter`, `j/k`, `h/l`, and arrow-key behavior. Global commands such as `<Space>e` and `:` are intercepted before tree dispatch so they remain reachable from tree focus.
 
 ## Release PTY gate
 
@@ -52,6 +52,8 @@ The macOS ReleaseSafe CI binary is exercised through a real pseudoterminal. The 
 - `Enter` expands a directory, `h` collapses it, `l` re-expands it, and `j` + `Enter` opens a nested file;
 - `1G`, counted `G`, `d2w`, `2dw`, `dd`, `ciw`, `dG`, `dgg`, `Ctrl-o`, and terminal Tab/`Ctrl-i` are checked by writing the resulting buffer to disk and comparing exact contents;
 - visible Ex mode survives cancellation and `:q!` exits the real process cleanly.
+
+A second startup with `zim .` exercises the [notes and web editing workflow](NEOVIM_WORKFLOWS.md). The PTY test verifies an eight-line transfer between buffers, cancellation of a live search, alternate-buffer cursor restoration, a wrapped Markdown paragraph, optional `jk`, counted put and clean `:x` exit.
 
 ## Validation rule
 

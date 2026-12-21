@@ -289,7 +289,7 @@ fn nativeOptSet(lua: *Lua) i32 {
     const runtime = runtimeFor(lua);
     const name = optionName(lua.checkString(1)) orelse lua.raiseErrorStr("unknown option", .{});
     const value: api_module.options.Value = switch (name) {
-        .number, .expandtab => .{ .boolean = lua.toBoolean(2) },
+        .number, .expandtab, .jkescape => .{ .boolean = lua.toBoolean(2) },
         .tabstop => .{ .integer = @intCast(lua.toInteger(2) catch lua.raiseErrorStr("tabstop must be an integer", .{})) },
     };
     runtime.api.optionSet(name, value) catch lua.raiseErrorStr("invalid option value", .{});
@@ -675,6 +675,7 @@ fn autocmdThunk(context: *api_module.events.Context) !void {
 fn optionName(name: []const u8) ?api_module.options.Name {
     if (std.mem.eql(u8, name, "number")) return .number;
     if (std.mem.eql(u8, name, "tabstop")) return .tabstop;
+    if (std.mem.eql(u8, name, "jkescape")) return .jkescape;
     if (std.mem.eql(u8, name, "expandtab")) return .expandtab;
     return null;
 }
@@ -790,6 +791,8 @@ test "embedded Lua exposes options keymaps commands and autocommands" {
     try runtime.eval(
         \\assert(zim.version == '1.0.0')
         \\zim.opt.number = true
+        \\assert(not zim.opt.jkescape)
+        \\zim.opt.jkescape = true
         \\zim.opt.tabstop = 8
         \\zim.keymap.set('normal', 'z', 'i')
         \\command_calls = 0
@@ -799,6 +802,7 @@ test "embedded Lua exposes options keymaps commands and autocommands" {
         \\zim.autocmd.create('TextChanged', function(ev) event_calls = event_calls + 1 end)
     );
     try std.testing.expect(api.options.number);
+    try std.testing.expect(api.options.jkescape);
     try std.testing.expectEqual(@as(u16, 8), api.options.tabstop);
     try std.testing.expectEqual(@as(usize, 1), api.commands.count());
     try std.testing.expectEqual(@as(usize, 1), api.autocmds.count());

@@ -129,13 +129,81 @@ def undo_and_restore(master: int, path: Path, expected: str, label: str) -> bool
     return write_and_expect(master, path, expected, f"undo after {label}")
 
 
+def launch(executable: str, project: str, config: str, *args: str) -> tuple[int, int]:
+    pid, master = pty.fork()
+    if pid == 0:
+        # Hosted runners can start a PTY with zero width and height.
+        fcntl.ioctl(sys.stdout.fileno(), termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        env = os.environ.copy()
+        env.setdefault("TERM", "xterm-256color")
+        env["XDG_CONFIG_HOME"] = config
+        os.chdir(project)
+        os.execve(executable, [executable, *args], env)
+    return pid, master
+
+
+def workflow_smoke(executable: str) -> int:
+    """Verify the bytes saved after editing across the tree and three buffers."""
+    with tempfile.TemporaryDirectory(prefix="zim-workflow-") as project, tempfile.TemporaryDirectory() as config:
+        settings = Path(config, "zim")
+        settings.mkdir()
+        (settings / "init.lua").write_text("zim.opt.jkescape = true\n", encoding="utf-8")
+        web = Path(project, "web")
+        web.mkdir()
+        html = web / "index.html"
+        body = "".join(f"let line{i} = 1;\n" for i in range(8))
+        html.write_text(f'<script type="module">\n{body}</script>\n', encoding="utf-8")
+        pid, master = launch(executable, project, config, ".")
+        reaped = False
+        try:
+            if b"FILES" not in drain(master, 1.5):
+                print("interactive-smoke: directory startup did not open the tree", file=sys.stderr)
+                return 1
+            send(master, b"\rj\r")
+            send(master, b"jV7jy")
+            send(master, b"/line\x1b")  # Cancel preview without moving the original selection start.
+            send(master, b"\x17haruntime.js\r")
+            send(master, b"pggdd")
+            if not write_and_expect(master, web / "runtime.js", body, "extract eight lines"):
+                return 1
+            send(master, b" b")
+            send(master, b'V7jdkgJhi src="runtime.js"\x1b')
+            if not write_and_expect(master, html, '<script type="module" src="runtime.js"></script>\n', "link script"):
+                return 1
+
+            # Return to the project root. Soft wrapping must leave the paragraph
+            # intact, and the quick jk chord should leave Insert before yy4p.
+            send(master, b"\x17hgga20260101.md\r")
+            send(master, b" e")
+            paragraph = "A long paragraph. " * 7 + "End."
+            send(master, b"i" + paragraph[:72].encode())
+            send(master, paragraph[72:].encode() + b"\r[] task")
+            send(master, b"jk")
+            send(master, b"yy4p")
+            expected = paragraph + "\n" + "\n".join(["[] task"] * 5)
+            if not write_and_expect(master, Path(project, "20260101.md"), expected, "wrapped note and tasks"):
+                return 1
+            send(master, b":x\r")
+            status = wait_for_exit(pid, 3.0)
+            reaped = status is not None
+            if status != 0:
+                print(f"interactive-smoke: :x failed with wait status {status}", file=sys.stderr)
+                return 1
+            print("interactive-smoke: JS extraction + alternate file + wrapped Markdown + jk + :x passed")
+            return 0
+        finally:
+            if not reaped:
+                reap(pid)
+            os.close(master)
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         print("usage: interactive_smoke.py /path/to/zim", file=sys.stderr)
         return 2
 
     executable = os.path.abspath(sys.argv[1])
-    with tempfile.TemporaryDirectory(prefix="zim-interactive-") as project:
+    with tempfile.TemporaryDirectory(prefix="zim-interactive-") as project, tempfile.TemporaryDirectory() as config:
         src = Path(project, "src")
         src.mkdir()
         initial_text = (
@@ -154,20 +222,7 @@ def main() -> int:
         sample.write_text(initial_text, encoding="utf-8")
         lines = initial_text.splitlines(keepends=True)
 
-        pid, master = pty.fork()
-        if pid == 0:
-            # pty.fork() inherits an unspecified size on hosted runners. Give Zim
-            # the same useful geometry a real terminal would provide so centered
-            # dashboard/popup assertions test rendering rather than zero-size PTYs.
-            fcntl.ioctl(
-                sys.stdout.fileno(),
-                termios.TIOCSWINSZ,
-                struct.pack("HHHH", 30, 120, 0, 0),
-            )
-            env = os.environ.copy()
-            env.setdefault("TERM", "xterm-256color")
-            os.chdir(project)
-            os.execve(executable, [executable], env)
+        pid, master = launch(executable, project, config)
 
         reaped = False
         try:
@@ -226,6 +281,8 @@ def main() -> int:
             # contiguously in this renderer diff; the disk-backed edit/write proof below
             # verifies that this exact file became the active editor buffer.
             send(master, b"j\r", 0.5)
+            # Enter leaves the tree visible and hands the keyboard to the editor.
+            send(master, b" e")
 
             # Ex entry must work even when the explorer owns the keyboard.
             # Use an observable disk side effect instead of renderer bytes:
@@ -344,7 +401,6 @@ def main() -> int:
             print(
                 "interactive-smoke: tree focus + counted motions + operator parity + native Ex :q! passed"
             )
-            return 0
         finally:
             if not reaped:
                 reap(pid)
@@ -352,6 +408,8 @@ def main() -> int:
                 os.close(master)
             except OSError:
                 pass
+
+    return workflow_smoke(executable)
 
 
 if __name__ == "__main__":

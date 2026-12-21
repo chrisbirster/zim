@@ -10,7 +10,9 @@ On a normal exit Zim atomically writes the last workspace session below the plat
 state/session.json
 ```
 
-When Zim starts without an explicit file or directory target, it attempts to restore that session. The snapshot includes:
+When Zim starts without a target, it attempts to restore the last session if it was saved from the same working directory. Starting in a different directory opens a fresh dashboard so relative paths from the previous project cannot point at the new one. The same directory check applies to recovery. Older snapshots lack this field and retain their original restore behavior. Use `zim .` to start directly in the current directory tree.
+
+The snapshot includes the following data.
 
 - project root
 - every open buffer, including unsaved text and modified state

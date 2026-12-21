@@ -3,6 +3,7 @@ const std = @import("std");
 pub const Kind = enum {
     plugin,
     completion,
+    hover,
 };
 
 pub const Item = struct {

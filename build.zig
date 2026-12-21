@@ -158,6 +158,8 @@ pub fn build(b: *std.Build) void {
         .optimize = hondo_optimize,
     }) orelse return;
     const hondo = hondo_dep.module("hondo");
+    // Wrap at the same grapheme boundaries used by Hondo's cell grid.
+    const uucode = hondo.import_table.get("uucode").?;
 
     const build_ui = b.addSystemCommand(&.{ "node", "scripts/build-ui.mjs" });
     const ui_step = b.step("ui", "Bundle the Solid/Hondo Zim application chrome");
@@ -170,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "hondo", .module = hondo },
+            .{ .name = "uucode", .module = uucode },
             .{ .name = "language", .module = language_module },
             .{ .name = "zlua", .module = zlua },
             .{ .name = "terminal", .module = terminal_module },
@@ -196,6 +199,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "hondo", .module = hondo },
+            .{ .name = "uucode", .module = uucode },
             .{ .name = "language", .module = language_module },
             .{ .name = "zlua", .module = zlua },
             .{ .name = "terminal", .module = terminal_module },
