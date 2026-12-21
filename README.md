@@ -10,6 +10,10 @@ Zim is a fast, local-first, terminal-only modal programmer's editor written in Z
 
 Active development happens at **https://github.com/chrisbirster/zim**.
 
+## Try the editor
+
+Run `zim .` in a project folder. Press `a` to create a file, `Space e` to hide or show the explorer, and `Space b` to return to your previous buffer. See [Notes and web editing](docs/NEOVIM_WORKFLOWS.md) for a keyboard walkthrough and the optional `jk` shortcut.
+
 ## Product direction
 
 Zim is a **terminal editor, permanently**.

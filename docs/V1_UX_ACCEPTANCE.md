@@ -18,6 +18,8 @@ Running `zim` with no file opens a Zim-branded dashboard in the editor area:
 The built-in leader is Space for the default configuration.
 
 - `<leader>e` toggles the project explorer
+- `<leader>b` switches to the alternate buffer
+- `<leader>f` requests formatting
 - `<leader>a` pins the current file and exact cursor location
 - `<leader>h` opens the Harpoon-style pin picker
 - `<leader>z` toggles Zen/workspace chrome
@@ -29,7 +31,9 @@ Leader handling must remain on the native Zig input path; ordinary editing keyst
 `<leader>e` opens a file tree rooted at the project/current working directory. The tree supports at minimum:
 
 - `j`/`k` or arrows to move
-- Enter to open a file and return focus to the editor
+- Enter to open a file and focus the editor while keeping the tree visible
+- `Ctrl-W h` and `Ctrl-W l` to move between the tree and editor
+- `a` to add a file or directory and `H` to toggle hidden entries
 - `r` to refresh
 - Escape or `<leader>e` to close
 

@@ -5,6 +5,7 @@ const language_bridge = @import("language_bridge.zig");
 const lsp_bridge = @import("lsp_bridge.zig");
 const pins_module = @import("pins.zig");
 const extmarks_module = @import("extmarks.zig");
+const Pattern = @import("search.zig").Pattern;
 const plugin_ui = @import("plugin_ui.zig");
 
 pub const Buffer = buffer_module.Buffer;
@@ -201,7 +202,11 @@ pub const Editor = struct {
     change_list: std.ArrayList(Location) = .empty,
     change_index: usize = 0,
 
+    alternate_buffer: ?BufferId = null,
     search_pattern: std.ArrayList(u8) = .empty,
+    search_origin: usize = 0,
+    search_forward: bool = true,
+    highlight_search: bool = false,
     command_line: std.ArrayList(u8) = .empty,
     command_prompt: CommandPrompt = .ex,
     visual_anchor: ?usize = null,
@@ -812,6 +817,7 @@ pub const Editor = struct {
         const before_buffer_id = self.currentBufferConst().id;
         const before_revision = self.currentBufferConst().revision;
         const key = self.resolveKey(incoming);
+        if (self.popup.open and self.popup.kind == .hover and key != .escape) self.popupClose();
         if (self.popup.open) {
             const handled = try self.handlePopup(key);
             if (handled) {
@@ -932,8 +938,7 @@ pub const Editor = struct {
         const current_id = self.currentWindow().buffer_id;
         const index = self.bufferIndexById(current_id).?;
         const next = (index + 1) % self.buffers.items.len;
-        self.currentWindow().buffer_id = self.buffers.items[next].id;
-        self.currentWindow().cursor = 0;
+        self.switchBuffer(self.buffers.items[next].id);
     }
 
     pub fn previousBuffer(self: *Editor) void {
@@ -941,26 +946,64 @@ pub const Editor = struct {
         const current_id = self.currentWindow().buffer_id;
         const index = self.bufferIndexById(current_id).?;
         const previous = if (index == 0) self.buffers.items.len - 1 else index - 1;
-        self.currentWindow().buffer_id = self.buffers.items[previous].id;
-        self.currentWindow().cursor = 0;
+        self.switchBuffer(self.buffers.items[previous].id);
     }
 
     pub fn editPath(self: *Editor, path: []const u8) !bool {
         if (self.currentBuffer().modified) {
-            self.setStatus("No write since last change (add ! to override later)", .{});
+            self.setStatus("No write since last change", .{});
             return false;
         }
+        return self.openBuffer(path);
+    }
+
+    fn switchBuffer(self: *Editor, id: BufferId) void {
+        const window = self.currentWindow();
+        if (window.buffer_id == id) return;
+        const target = self.bufferById(id) orelse return;
+        self.currentBuffer().last_cursor = window.cursor;
+        self.alternate_buffer = window.buffer_id;
+        window.buffer_id = id;
+        window.cursor = @min(target.last_cursor, target.text.items.len);
+        window.preferred_column = null;
+        window.scroll_line = 0;
+        window.scroll_wrap = 0;
+        self.finishUndoGroup();
+    }
+
+    fn switchAlternate(self: *Editor) bool {
+        const id = self.alternate_buffer orelse {
+            self.setStatus("No alternate buffer", .{});
+            return false;
+        };
+        self.switchBuffer(id);
+        self.setStatus("buffer {s}", .{self.currentPath() orelse "[No Name]"});
+        return true;
+    }
+
+    pub fn withoutDot(path: []const u8) []const u8 {
+        return if (path.len >= 2 and path[0] == '.' and std.fs.path.isSep(path[1])) path[2..] else path;
+    }
+
+    /// The tree switches buffers without discarding the old buffer or its edits.
+    /// Pin the root before opening a nested file from the dashboard.
+    pub fn openTreePath(self: *Editor, path: []const u8) !bool {
+        if (self.project_root == null) self.project_root = try self.allocator.dupe(u8, self.pinProjectRoot());
+        if (!try self.openBuffer(withoutDot(path))) return false;
+        try self.syncCurrentLanguage(false);
+        try self.syncCurrentLsp(false);
+        return true;
+    }
+
+    fn openBuffer(self: *Editor, path: []const u8) !bool {
         for (self.buffers.items) |*buffer| {
-            if (buffer.path) |existing| {
-                if (std.mem.eql(u8, existing, path)) {
-                    self.currentWindow().buffer_id = buffer.id;
-                    self.currentWindow().cursor = 0;
-                    self.setStatus("buffer {s}", .{path});
-                    return true;
-                }
+            const existing = buffer.path orelse continue;
+            if (std.mem.eql(u8, withoutDot(existing), withoutDot(path))) {
+                self.switchBuffer(buffer.id);
+                self.setStatus("buffer {s}", .{path});
+                return true;
             }
         }
-
         const id = self.allocateBufferId();
         var buffer = try Buffer.init(self.allocator, id, path);
         errdefer buffer.deinit(self.allocator);
@@ -971,10 +1014,19 @@ pub const Editor = struct {
             return false;
         }
         try self.buffers.append(self.allocator, buffer);
-        self.currentWindow().buffer_id = id;
-        self.currentWindow().cursor = 0;
+        self.switchBuffer(id);
         if (load_result == .new_file) self.setStatus("new file {s}", .{path}) else self.setStatus("opened {s}", .{path});
         return true;
+    }
+
+    pub fn requestQuit(self: *Editor) void {
+        for (self.buffers.items) |buffer| {
+            if (buffer.modified) {
+                self.setStatus("No write since last change in {s} (use :q! to discard)", .{buffer.path orelse "[No Name]"});
+                return;
+            }
+        }
+        self.quit_requested = true;
     }
 
     pub fn writeCurrent(self: *Editor) !bool {
@@ -1141,6 +1193,22 @@ pub const Editor = struct {
         };
     }
 
+    fn navigateSource(self: *Editor, hover: bool) !bool {
+        const origin = self.currentLocation();
+        if (try @import("js_navigation.zig").navigate(self, hover)) {
+            if (!hover) try self.recordJump(origin, self.currentLocation());
+        } else if (self.lsp_state.client.state == .ready) {
+            if (hover) {
+                _ = self.lspRequestHover() catch |err| self.setStatus("hover unavailable: {s}", .{@errorName(err)});
+            } else {
+                _ = self.lspRequestDefinition() catch |err| self.setStatus("definition unavailable: {s}", .{@errorName(err)});
+            }
+        } else {
+            self.setStatus("No {s} found", .{if (hover) "signature" else "definition"});
+        }
+        return true;
+    }
+
     fn handleNormalCodepoint(self: *Editor, cp: u21, key: Key) !bool {
         if (self.pending_register_select) {
             self.pending_register_select = false;
@@ -1237,6 +1305,8 @@ pub const Editor = struct {
                 }
                 return true;
             }
+            if (cp == 'J') return self.joinLines(self.takeCount(), false);
+            if (cp == 'd') return self.navigateSource(false);
             if (cp == 'p') return self.openPinSwitcher();
             if (cp == ';') return self.changeListMove(-1);
             if (cp == ',') return self.changeListMove(1);
@@ -1330,8 +1400,10 @@ pub const Editor = struct {
                 _ = try self.searchWordUnderCursor(false);
                 break :blk true;
             },
-            'i' => blk: {
+            'i', 'I', 'A' => blk: {
                 try self.beginChange(key);
+                if (cp == 'I') self.currentWindow().cursor = firstNonBlank(self.text(), lineStartAt(self.text(), self.cursor()));
+                if (cp == 'A') self.currentWindow().cursor = lineEnd(self.text(), self.cursor());
                 self.mode = .insert;
                 break :blk true;
             },
@@ -1353,6 +1425,8 @@ pub const Editor = struct {
                 self.mode = .insert;
                 break :blk true;
             },
+            'K' => try self.navigateSource(true),
+            'J' => try self.joinLines(count, true),
             'x' => blk: {
                 try self.beginChange(key);
                 for (0..count) |_| if (!(try self.deleteCharacter())) break;
@@ -1404,7 +1478,7 @@ pub const Editor = struct {
             },
             'p', 'P' => blk: {
                 try self.beginChange(key);
-                for (0..count) |_| try self.putRegister(cp == 'p');
+                try self.putRegister(cp == 'p', count);
                 self.selected_register = null;
                 self.finishUndoGroup();
                 try self.finishChange();
@@ -1436,11 +1510,11 @@ pub const Editor = struct {
                 break :blk true;
             },
             'n' => blk: {
-                _ = self.search(true);
+                _ = self.search(self.search_forward);
                 break :blk true;
             },
             'N' => blk: {
-                _ = self.search(false);
+                _ = self.search(!self.search_forward);
                 break :blk true;
             },
             'f' => blk: {
@@ -1537,7 +1611,7 @@ pub const Editor = struct {
             },
             .backspace => try self.backspace(),
             .enter => blk: {
-                try self.insertBytes("\n");
+                try self.insertLineBreak(.split);
                 break :blk true;
             },
             .tab => blk: {
@@ -1666,39 +1740,35 @@ pub const Editor = struct {
             self.pending_g = false;
             switch (key) {
                 .codepoint => |cp| if (cp == 'g') {
-                    self.moveToLine(0);
+                    self.moveToLine(self.takeCount() - 1);
                     return true;
                 },
                 else => {},
             }
         }
         return switch (key) {
-            .escape => blk: {
+            .escape, .ctrl_c => blk: {
+                self.resetPending();
                 self.mode = .normal;
                 self.visual_anchor = null;
                 break :blk true;
             },
-            .left => self.repeatMotion(.left, 1),
-            .right => self.repeatMotion(.right, 1),
-            .up => self.repeatMotion(.up, 1),
-            .down => self.repeatMotion(.down, 1),
+            .left, .right, .up, .down, .ctrl_u, .ctrl_d, .ctrl_f, .ctrl_b => self.handleNormal(key),
             .codepoint => |cp| blk: {
                 switch (cp) {
-                    'h' => _ = self.moveLeft(),
-                    'j' => _ = self.moveDown(),
-                    'k' => _ = self.moveUp(),
-                    'l' => _ = self.moveRight(),
-                    'w' => self.moveWordForward(),
-                    'W' => self.moveWORDForward(),
-                    'b' => self.moveWordBackward(),
-                    'B' => self.moveWORDBackward(),
-                    'e' => self.moveWordEnd(),
-                    'E' => self.moveWORDEnd(),
-                    '0' => self.currentWindow().cursor = lineStartAt(self.text(), self.cursor()),
-                    '^' => self.currentWindow().cursor = firstNonBlank(self.text(), lineStartAt(self.text(), self.cursor())),
-                    '$' => self.currentWindow().cursor = lineEnd(self.text(), self.cursor()),
-                    'G' => self.moveToLastLine(),
+                    // Share normal motion counts without dispatching normal edits.
+                    '0'...'9', 'h', 'j', 'k', 'l', 'w', 'W', 'b', 'B', 'e', 'E', '^', '$', 'G', '%', '{', '}' => return self.handleNormalCodepoint(cp, key),
                     'g' => self.pending_g = true,
+                    'v', 'V' => {
+                        const target: Mode = if (cp == 'v') .visual else .visual_line;
+                        self.resetPending();
+                        if (self.mode == target) {
+                            self.mode = .normal;
+                            self.visual_anchor = null;
+                        } else {
+                            self.mode = target;
+                        }
+                    },
                     'y', 'd', 'c' => {
                         const op: Operator = if (cp == 'y') .yank else if (cp == 'd') .delete else .change;
                         if (op != .yank) try self.beginChange(key);
@@ -1725,6 +1795,10 @@ pub const Editor = struct {
     fn handleCommandLine(self: *Editor, key: Key) !bool {
         return switch (key) {
             .escape => blk: {
+                if (self.command_prompt != .ex) {
+                    self.setCursor(self.search_origin);
+                    self.status_len = 0;
+                }
                 self.command_line.items.len = 0;
                 self.mode = .normal;
                 break :blk true;
@@ -1733,6 +1807,7 @@ pub const Editor = struct {
                 if (self.command_line.items.len > 0) {
                     const previous = previousCodepointStart(self.command_line.items, self.command_line.items.len);
                     self.command_line.items.len = previous;
+                    self.previewSearch();
                 }
                 break :blk true;
             },
@@ -1746,6 +1821,7 @@ pub const Editor = struct {
                 const len = std.unicode.utf8Encode(cp, &encoded) catch 0;
                 if (len == 0) break :blk false;
                 try self.command_line.appendSlice(self.allocator, encoded[0..len]);
+                self.previewSearch();
                 break :blk true;
             },
             else => false,
@@ -1757,9 +1833,14 @@ pub const Editor = struct {
         switch (self.command_prompt) {
             .ex => try self.executeEx(command),
             .search_forward, .search_backward => {
-                self.search_pattern.items.len = 0;
-                try self.search_pattern.appendSlice(self.allocator, command);
-                _ = self.search(self.command_prompt == .search_forward);
+                self.setCursor(self.search_origin);
+                if (command.len != 0) {
+                    try self.search_pattern.ensureTotalCapacity(self.allocator, command.len);
+                    self.search_pattern.clearRetainingCapacity();
+                    self.search_pattern.appendSliceAssumeCapacity(command);
+                }
+                self.search_forward = self.command_prompt == .search_forward;
+                _ = self.search(self.search_forward);
             },
         }
         self.command_line.items.len = 0;
@@ -1776,21 +1857,24 @@ pub const Editor = struct {
         if (std.mem.eql(u8, name, "w") or std.mem.eql(u8, name, "write")) {
             _ = try self.writeCurrent();
         } else if (std.mem.eql(u8, name, "q") or std.mem.eql(u8, name, "quit")) {
-            if (self.currentBuffer().modified) {
-                self.setStatus("No write since last change (use :q! to discard)", .{});
-            } else {
-                self.quit_requested = true;
-            }
+            self.requestQuit();
         } else if (std.mem.eql(u8, name, "q!")) {
             self.quit_requested = true;
         } else if (std.mem.eql(u8, name, "wq") or std.mem.eql(u8, name, "x")) {
-            if (try self.writeCurrent()) self.quit_requested = true;
+            if ((std.mem.eql(u8, name, "x") and !self.currentBuffer().modified) or try self.writeCurrent()) self.requestQuit();
         } else if (std.mem.eql(u8, name, "e") or std.mem.eql(u8, name, "edit")) {
             if (args.len == 0) {
                 self.setStatus("edit requires a path", .{});
+            } else if (std.mem.eql(u8, args, "#")) {
+                _ = self.switchAlternate();
             } else {
                 _ = try self.editPath(args);
             }
+        } else if (std.mem.eql(u8, name, "b#") or (std.mem.eql(u8, name, "b") and std.mem.eql(u8, args, "#"))) {
+            _ = self.switchAlternate();
+        } else if (std.mem.eql(u8, name, "noh") or std.mem.eql(u8, name, "nohlsearch")) {
+            self.highlight_search = false;
+            self.status_len = 0;
         } else if (std.mem.eql(u8, name, "bn") or std.mem.eql(u8, name, "bnext")) {
             self.nextBuffer();
         } else if (std.mem.eql(u8, name, "bp") or std.mem.eql(u8, name, "bprev")) {
@@ -1802,8 +1886,7 @@ pub const Editor = struct {
                 if (number == 0 or number > self.buffers.items.len) {
                     self.setStatus("buffer {d} does not exist", .{number});
                 } else {
-                    self.currentWindow().buffer_id = self.buffers.items[number - 1].id;
-                    self.currentWindow().cursor = 0;
+                    self.switchBuffer(self.buffers.items[number - 1].id);
                 }
             } else |_| {
                 self.setStatus("invalid buffer number", .{});
@@ -1894,7 +1977,12 @@ pub const Editor = struct {
         } else if (std.mem.eql(u8, name, "codeaction")) {
             _ = self.lspRequestCodeAction() catch |err| self.setStatus("code action unavailable: {s}", .{@errorName(err)});
         } else if (std.mem.eql(u8, name, "format")) {
-            _ = self.lspRequestFormatting() catch |err| self.setStatus("format unavailable: {s}", .{@errorName(err)});
+            const ext = std.fs.path.extension(self.currentPath() orelse "");
+            if (ext.len > 1 and @import("lsp/registry.zig").findByPath(self.currentPath().?) == null) {
+                self.setStatus("No formatter available for {s}", .{ext[1..]});
+            } else {
+                _ = self.lspRequestFormatting() catch |err| self.setStatus("format unavailable: {s}", .{@errorName(err)});
+            }
         } else if (std.mem.eql(u8, name, "complete")) {
             _ = self.lspRequestCompletion() catch |err| self.setStatus("completion unavailable: {s}", .{@errorName(err)});
         } else if (std.mem.eql(u8, name, "lspapply")) {
@@ -1909,6 +1997,7 @@ pub const Editor = struct {
     fn enterCommand(self: *Editor, prompt: CommandPrompt) void {
         self.command_line.items.len = 0;
         self.command_prompt = prompt;
+        self.search_origin = self.cursor();
         self.mode = .command_line;
     }
 
@@ -1917,7 +2006,7 @@ pub const Editor = struct {
         self.mode = mode;
     }
 
-    fn visualRange(self: *const Editor) Range {
+    pub fn visualRange(self: *const Editor) Range {
         const anchor = self.visual_anchor orelse self.cursor();
         const current = self.cursor();
         if (self.mode == .visual_line) {
@@ -2114,17 +2203,27 @@ pub const Editor = struct {
     }
 
     fn applyOperator(self: *Editor, op: Operator, range: Range) !void {
+        const line_count = if (range.kind == .linewise)
+            registerLineCount(self.text()[range.start..range.end])
+        else
+            0;
         switch (op) {
             .yank => {
                 try self.setRegister(range, .yank);
                 self.selected_register = null;
-                self.setStatus("yanked", .{});
+                if (self.visual_anchor != null) self.setCursor(range.start);
+                if (line_count > 1) self.setStatus("{d} lines yanked", .{line_count}) else self.setStatus("yanked", .{});
                 self.mode = .normal;
                 self.visual_anchor = null;
                 self.resetOperator();
             },
             .delete => {
                 try self.deleteRange(range);
+                if (range.kind == .linewise and self.text().len > 0) {
+                    const probe = @min(range.start, self.text().len - 1);
+                    self.setCursor(firstNonBlank(self.text(), lineStartAt(self.text(), probe)));
+                }
+                if (line_count > 1) self.setStatus("{d} fewer lines", .{line_count});
                 self.mode = .normal;
                 self.visual_anchor = null;
                 self.resetOperator();
@@ -2219,24 +2318,49 @@ pub const Editor = struct {
         return &self.unnamed_register;
     }
 
-    fn putRegister(self: *Editor, after: bool) !void {
+    fn registerLineCount(bytes: []const u8) usize {
+        return std.mem.countScalar(u8, bytes, '\n') + @as(usize, @intFromBool(bytes.len > 0 and bytes[bytes.len - 1] != '\n'));
+    }
+
+    fn putRegister(self: *Editor, after: bool, count: usize) !void {
         const register = self.readRegister();
-        if (register.bytes.items.len == 0) return;
-        const register_kind = register.kind;
-        const payload = try self.allocator.dupe(u8, register.bytes.items);
-        defer self.allocator.free(payload);
-        try self.ensureUndoSnapshot();
+        const payload = register.bytes.items;
+        if (payload.len == 0) return;
         const buffer = self.currentBuffer();
+        const bytes = self.text();
+        const linewise = register.kind == .linewise;
         var insertion = self.cursor();
-        if (register_kind == .linewise) {
-            const end = lineEnd(buffer.text.items, insertion);
-            insertion = if (after and end < buffer.text.items.len) end + 1 else lineStartAt(buffer.text.items, insertion);
-        } else if (after and insertion < buffer.text.items.len) {
-            insertion = nextCodepointStart(buffer.text.items, insertion);
+        var prefix_newline = false;
+        if (linewise) {
+            const end = lineEnd(bytes, insertion);
+            prefix_newline = after and end == bytes.len;
+            insertion = if (after) @min(end + 1, bytes.len) else lineStartAt(bytes, insertion);
+        } else if (after and insertion < bytes.len and bytes[insertion] != '\n') {
+            insertion = nextCodepointStart(bytes, insertion);
         }
-        try insertSliceAt(buffer, self.allocator, insertion, payload);
+
+        // The register may come from an unterminated final line. Separate
+        // complete rows, preserving the destination's final newline state.
+        const body = if (linewise and payload[payload.len - 1] == '\n') payload[0 .. payload.len - 1] else payload;
+        const prefix: usize = @intFromBool(prefix_newline);
+        const suffix = linewise and (!prefix_newline or bytes.len == 0);
+        var paste: std.ArrayList(u8) = .empty;
+        defer paste.deinit(self.allocator);
+        if (prefix_newline) try paste.append(self.allocator, '\n');
+        for (0..count) |i| {
+            try paste.appendSlice(self.allocator, body);
+            if (linewise and (i + 1 < count or suffix)) try paste.append(self.allocator, '\n');
+        }
+        try self.ensureUndoSnapshot();
+        try insertSliceAt(buffer, self.allocator, insertion, paste.items);
         buffer.markChanged();
-        self.currentWindow().cursor = @min(insertion, buffer.text.items.len);
+        if (linewise) {
+            self.setCursor(firstNonBlank(self.text(), insertion + prefix));
+            const lines = count * registerLineCount(payload);
+            if (lines > 1) self.setStatus("{d} more lines", .{lines});
+        } else {
+            self.setCursor(previousCodepointStart(self.text(), insertion + paste.items.len));
+        }
     }
 
     fn insertCodepoint(self: *Editor, codepoint: u21) !void {
@@ -2264,16 +2388,81 @@ pub const Editor = struct {
     }
 
     fn openLineBelow(self: *Editor) !void {
-        const end = lineEnd(self.text(), self.cursor());
-        self.currentWindow().cursor = end;
-        try self.insertBytes("\n");
+        try self.insertLineBreak(.below);
     }
 
     fn openLineAbove(self: *Editor) !void {
-        const start = lineStartAt(self.text(), self.cursor());
-        self.currentWindow().cursor = start;
-        try self.insertBytes("\n");
-        self.currentWindow().cursor = start;
+        try self.insertLineBreak(.above);
+    }
+
+    fn opensHtmlElement(left: []const u8) bool {
+        if (!std.mem.endsWith(u8, left, ">") or std.mem.endsWith(u8, left, "/>")) return false;
+        const tag_start = std.mem.lastIndexOfScalar(u8, left, '<') orelse return false;
+        const tag = left[tag_start + 1 .. left.len - 1];
+        if (tag.len == 0 or !std.ascii.isAlphabetic(tag[0])) return false;
+        const name = tag[0 .. std.mem.indexOfAny(u8, tag, " \t") orelse tag.len];
+        const void_elements = [_][]const u8{ "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr" };
+        for (void_elements) |item| if (std.ascii.eqlIgnoreCase(item, name)) return false;
+        return true;
+    }
+
+    fn insertLineBreak(self: *Editor, where: enum { split, above, below }) !void {
+        const bytes = self.text();
+        const start = lineStartAt(bytes, self.cursor());
+        const end = lineEnd(bytes, self.cursor());
+        const at = switch (where) {
+            .split => self.cursor(),
+            .above => start,
+            .below => end,
+        };
+        const path = self.currentPath() orelse "";
+        const html = std.ascii.endsWithIgnoreCase(path, ".html") or std.ascii.endsWithIgnoreCase(path, ".htm");
+        const js = std.ascii.endsWithIgnoreCase(path, ".js") or std.ascii.endsWithIgnoreCase(path, ".mjs") or std.ascii.endsWithIgnoreCase(path, ".cjs");
+        var indent: []const u8 = "";
+        var extra: []const u8 = "";
+        if (html or js) {
+            const limit = if (where == .split) at else end;
+            indent = bytes[start..@min(limit, firstNonBlank(bytes, start))];
+            if (where != .above) {
+                const left = std.mem.trimEnd(u8, bytes[start..at], " \t");
+                const right = bytes[at..end];
+                const opens = if (html) opensHtmlElement(left) else std.mem.endsWith(u8, left, "{");
+                const closes = std.mem.startsWith(u8, right, if (html) "</" else "}");
+                if (opens and !closes) extra = "  ";
+                if (closes and !opens) indent = indent[0..indent.len -| 2];
+            }
+        }
+        // Copy the indent before growing the buffer it points into.
+        const newline = try std.mem.concat(self.allocator, u8, if (where == .above) &.{ indent, "\n" } else &.{ "\n", indent, extra });
+        defer self.allocator.free(newline);
+        try self.ensureUndoSnapshot();
+        self.setCursor(at);
+        try self.insertBytes(newline);
+        if (where == .above) self.setCursor(start + indent.len);
+    }
+
+    fn joinLines(self: *Editor, count: usize, with_space: bool) !bool {
+        const buffer = self.currentBuffer();
+        var boundary = lineEnd(self.text(), self.cursor());
+        if (boundary + 1 >= self.text().len) return true;
+        try self.beginChange(.{ .codepoint = if (with_space) 'J' else 'g' });
+        if (!with_space and !self.replaying_change) try self.current_change.append(self.allocator, .{ .codepoint = 'J' });
+        try self.ensureUndoSnapshot();
+        for (0..@max(count, 2) - 1) |_| {
+            const bytes = self.text();
+            if (boundary + 1 >= bytes.len) break;
+            const next = if (with_space) firstNonBlank(bytes, boundary + 1) else boundary + 1;
+            const space = with_space and boundary > 0 and !isSpaceByte(bytes[boundary - 1]) and
+                next < bytes.len and bytes[next] != ')' and bytes[next] != '\n';
+            buffer.deleteBytes(boundary, next);
+            if (space) try insertSliceAt(buffer, self.allocator, boundary, " ");
+            self.setCursor(boundary);
+            boundary = lineEnd(self.text(), boundary);
+        }
+        buffer.markChanged();
+        self.finishUndoGroup();
+        try self.finishChange();
+        return true;
     }
 
     fn moveLeft(self: *Editor) bool {
@@ -2300,19 +2489,19 @@ pub const Editor = struct {
         const bytes = self.text();
         const current_cursor = self.cursor();
         const current_start = lineStartAt(bytes, current_cursor);
-        const byte_column = current_cursor - current_start;
+        const column = std.unicode.utf8CountCodepoints(bytes[current_start..current_cursor]) catch (current_cursor - current_start);
         if (direction < 0) {
             if (current_start == 0) return false;
             const previous_end = current_start - 1;
             const previous_start = lineStartAt(bytes, previous_end);
-            self.currentWindow().cursor = previous_start + @min(byte_column, previous_end - previous_start);
+            self.currentWindow().cursor = codepointOffset(bytes, previous_start, previous_end, column);
             return true;
         }
         const current_end = lineEnd(bytes, current_cursor);
         if (current_end >= bytes.len) return false;
         const next_start = current_end + 1;
         const next_end = lineEnd(bytes, next_start);
-        self.currentWindow().cursor = next_start + @min(byte_column, next_end - next_start);
+        self.currentWindow().cursor = codepointOffset(bytes, next_start, next_end, column);
         return true;
     }
 
@@ -2451,6 +2640,7 @@ pub const Editor = struct {
         const range = wordUnderCursor(self.text(), self.cursor()) orelse return false;
         self.search_pattern.items.len = 0;
         try self.search_pattern.appendSlice(self.allocator, self.text()[range.start..range.end]);
+        self.search_forward = forward;
         return self.search(forward);
     }
 
@@ -2508,37 +2698,35 @@ pub const Editor = struct {
         return self.performFind(pending, repeat.target);
     }
 
-    fn search(self: *Editor, forward: bool) bool {
-        const pattern = self.search_pattern.items;
+    pub fn activeSearchPattern(self: *const Editor) []const u8 {
+        if (self.commandOpen() and self.command_prompt != .ex) return self.command_line.items;
+        return if (self.highlight_search) self.search_pattern.items else "";
+    }
+
+    fn previewSearch(self: *Editor) void {
+        if (self.command_prompt == .ex) return;
+        self.setCursor(self.search_origin);
+        self.status_len = 0;
+        _ = self.selectMatch(self.command_line.items, self.command_prompt == .search_forward);
+    }
+
+    fn selectMatch(self: *Editor, pattern: []const u8, forward: bool) bool {
         if (pattern.len == 0) return false;
-        const bytes = self.text();
-        if (forward) {
-            const from = @min(self.cursor() +| 1, bytes.len);
-            if (std.mem.indexOfPos(u8, bytes, from, pattern)) |index| {
-                const origin = self.currentLocation();
-                self.currentWindow().cursor = index;
-                self.recordJump(origin, self.currentLocation()) catch {};
-                return true;
-            }
-            if (std.mem.indexOf(u8, bytes[0..from], pattern)) |index| {
-                self.currentWindow().cursor = index;
-                return true;
-            }
-        } else {
-            const upto = @min(self.cursor(), bytes.len);
-            if (std.mem.lastIndexOf(u8, bytes[0..upto], pattern)) |index| {
-                const origin = self.currentLocation();
-                self.currentWindow().cursor = index;
-                self.recordJump(origin, self.currentLocation()) catch {};
-                return true;
-            }
-            if (std.mem.lastIndexOf(u8, bytes, pattern)) |index| {
-                self.currentWindow().cursor = index;
-                return true;
-            }
-        }
-        self.setStatus("pattern not found: {s}", .{pattern});
-        return false;
+        const hit = Pattern.init(pattern).select(self.text(), self.cursor(), forward) orelse {
+            self.setStatus("pattern not found: {s}", .{pattern});
+            return false;
+        };
+        self.setCursor(hit.offset);
+        self.setStatus("[{d}/{d}]", .{ hit.ordinal, hit.total });
+        return true;
+    }
+
+    fn search(self: *Editor, forward: bool) bool {
+        const origin = self.currentLocation();
+        self.highlight_search = true;
+        if (!self.selectMatch(self.search_pattern.items, forward)) return false;
+        self.recordJump(origin, self.currentLocation()) catch {};
+        return true;
     }
 
     fn ensureUndoSnapshot(self: *Editor) !void {
@@ -2648,7 +2836,7 @@ pub const Editor = struct {
 
     fn goToLocation(self: *Editor, location: Location, linewise: bool) bool {
         const buffer = self.bufferById(location.buffer_id) orelse return false;
-        self.currentWindow().buffer_id = location.buffer_id;
+        self.switchBuffer(location.buffer_id);
         const offset = @min(location.offset, buffer.text.items.len);
         self.currentWindow().cursor = if (linewise)
             firstNonBlank(buffer.text.items, lineStartAt(buffer.text.items, offset))
@@ -3176,7 +3364,10 @@ fn isRegisterName(cp: u21) bool {
 
 fn offsetForLineCodepointColumn(bytes: []const u8, line_index: usize, column: usize) usize {
     const start = offsetForLineColumn(bytes, line_index, 0);
-    const end = lineEnd(bytes, start);
+    return codepointOffset(bytes, start, lineEnd(bytes, start), column);
+}
+
+fn codepointOffset(bytes: []const u8, start: usize, end: usize, column: usize) usize {
     var cursor = start;
     var current: usize = 0;
     while (cursor < end and current < column) : (current += 1) cursor = nextCodepointStart(bytes, cursor);
@@ -3424,6 +3615,91 @@ test "counts registers put and repeat last change work headlessly" {
     try std.testing.expect(std.mem.indexOf(u8, editor.text(), "one two ") != null);
     _ = try editor.handleKey(.{ .codepoint = '.' });
     try std.testing.expect(editor.text().len > "threeone two ".len);
+}
+
+test "workflow: extract an eight-line script through the linewise register" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, "web/index.html");
+    defer editor.deinit();
+    const script = "import {run} from './lib.js';\ntry {\n  run({\n    id: 42,\n  });\n} catch (e) {\n  throw e;\n}\n";
+    const opening = "<script type=\"module\">\n";
+    const closing = "</script>\n";
+    try editor.setText(opening ++ script ++ closing);
+    for ("jV7j") |byte| try std.testing.expect((try editor.handleKey(.{ .codepoint = byte })).handled);
+    const selection = editor.visualRange();
+    try std.testing.expectEqualStrings(script, editor.text()[selection.start..selection.end]);
+    _ = try editor.handleKey(.{ .codepoint = 'y' });
+    try std.testing.expectEqual(Mode.normal, editor.mode);
+    try std.testing.expectEqual(@as(usize, opening.len), editor.cursor());
+    try std.testing.expectEqual(RegisterKind.linewise, editor.unnamed_register.kind);
+    try std.testing.expectEqualStrings(script, editor.unnamed_register.bytes.items);
+    try std.testing.expectEqualStrings("8 lines yanked", editor.status());
+
+    try std.testing.expect(try editor.editPath("web/runtime.js"));
+    _ = try editor.handleKey(.{ .codepoint = 'p' });
+    try std.testing.expectEqualStrings("\n" ++ script, editor.text());
+    try std.testing.expectEqual(@as(usize, 1), editor.cursor());
+    try std.testing.expectEqualStrings("8 more lines", editor.status());
+    for ("ggdd") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    try std.testing.expectEqualStrings(script, editor.text());
+    editor.previousBuffer();
+    for ("V7jd") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    try std.testing.expectEqualStrings(opening ++ closing, editor.text());
+    try std.testing.expectEqual(@as(usize, opening.len), editor.cursor());
+    try std.testing.expectEqualStrings("8 fewer lines", editor.status());
+    try std.testing.expectEqualStrings(script, editor.numbered_registers[0].bytes.items);
+    try std.testing.expectEqualStrings(script, editor.numbered_registers[1].bytes.items);
+    for ("kgJhi src=\"runtime.js\"") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.escape);
+    try std.testing.expectEqualStrings("<script type=\"module\" src=\"runtime.js\"></script>\n", editor.text());
+}
+
+test "workflow: linewise counts preserve unterminated rows, indentation and undo" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, null);
+    defer editor.deinit();
+    try editor.setText("  last");
+    for ("yy4p") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    try std.testing.expectEqualStrings("  last\n  last\n  last\n  last\n  last", editor.text());
+    try std.testing.expectEqual(Position{ .line = 2, .column = 3 }, editor.cursorPosition());
+    try std.testing.expect(try editor.undo());
+    try std.testing.expectEqualStrings("  last", editor.text());
+    _ = try editor.handleKey(.{ .codepoint = 'P' });
+    try std.testing.expectEqualStrings("  last\n  last", editor.text());
+    try std.testing.expectEqual(Position{ .line = 1, .column = 3 }, editor.cursorPosition());
+    try editor.setText("a\nb\nc\n");
+    for ("Vj2") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.escape);
+    try std.testing.expectEqual(@as(usize, 0), editor.count_prefix);
+    for ("ggVjy2p") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    try std.testing.expectEqualStrings("a\na\nb\na\nb\nb\nc\n", editor.text());
+}
+
+test "workflow: split HTML tags and open JavaScript lines with local indentation" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, "index.html");
+    defer editor.deinit();
+    try editor.setText("<html><meta charset=\"utf-8\"><p>Hi</p></html>");
+    for ([_][]const u8{ "f>a", "f>a", "2f>a" }) |keys| {
+        for (keys) |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+        _ = try editor.handleKey(.enter);
+        _ = try editor.handleKey(.escape);
+    }
+    try std.testing.expectEqualStrings("<html>\n  <meta charset=\"utf-8\">\n  <p>Hi</p>\n</html>", editor.text());
+    try editor.currentBuffer().setPath(editor.allocator, "runtime.js");
+    try editor.setText("if (ready) {\n}");
+    for ("orun()") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.escape);
+    for ("O// setup") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.escape);
+    try std.testing.expectEqualStrings("if (ready) {\n  // setup\n  run()\n}", editor.text());
+    try editor.currentBuffer().setPath(editor.allocator, "notes.txt");
+    try editor.setText("  one\n    two\nthree\n");
+    for ("3J") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    try std.testing.expectEqualStrings("  one two three\n", editor.text());
+    for ("I#") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.escape);
+    for ("A!") |byte| _ = try editor.handleKey(.{ .codepoint = byte });
+    _ = try editor.handleKey(.enter);
+    _ = try editor.handleKey(.escape);
+    try std.testing.expectEqualStrings("  #one two three!\n\n", editor.text());
 }
 
 test "visual line delete and search are editor-core behavior" {
@@ -3853,4 +4129,71 @@ test "LSP completion response opens native popup and acceptance inserts insertTe
     _ = try editor.handleKey(.enter);
     try std.testing.expectEqualStrings("value()x", editor.text());
     try std.testing.expect(!editor.popup.open);
+}
+
+test "incremental smart-case search previews, cancels and commits one jump" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, null);
+    defer editor.deinit();
+    try editor.setText("reference compareReference reference");
+    for ("/reference") |key| _ = try editor.handleKey(.{ .codepoint = key });
+    try std.testing.expectEqual(17, editor.cursor());
+    try std.testing.expectEqualStrings("[2/3]", editor.status());
+    try std.testing.expectEqual(0, editor.jump_list.items.len);
+    _ = try editor.handleKey(.{ .codepoint = 'X' });
+    try std.testing.expectEqual(0, editor.cursor());
+    _ = try editor.handleKey(.backspace);
+    try std.testing.expectEqual(17, editor.cursor());
+    _ = try editor.handleKey(.enter);
+    try std.testing.expectEqual(17, editor.cursor());
+    try std.testing.expectEqual(2, editor.jump_list.items.len);
+    for ("?compare") |key| _ = try editor.handleKey(.{ .codepoint = key });
+    try std.testing.expectEqual(10, editor.cursor());
+    _ = try editor.handleKey(.escape);
+    try std.testing.expectEqual(17, editor.cursor());
+    try std.testing.expectEqualStrings("reference", editor.activeSearchPattern());
+    _ = try editor.handleKey(.ctrl_o);
+    try std.testing.expectEqual(0, editor.cursor());
+    for ("?reference") |key| _ = try editor.handleKey(.{ .codepoint = key });
+    _ = try editor.handleKey(.enter);
+    try std.testing.expectEqual(27, editor.cursor());
+    _ = try editor.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(17, editor.cursor());
+    _ = try editor.handleKey(.{ .codepoint = 'N' });
+    try std.testing.expectEqual(27, editor.cursor());
+    try editor.executeEx("noh");
+    try std.testing.expectEqualStrings("", editor.activeSearchPattern());
+    _ = try editor.handleKey(.{ .codepoint = 'n' });
+    try std.testing.expectEqual(17, editor.cursor());
+}
+
+test "tree switches preserve hidden changes and never silently quit with another dirty buffer" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, "notes/first.md");
+    defer editor.deinit();
+    try editor.setText("first");
+    for ("A!") |key| _ = try editor.handleKey(.{ .codepoint = key });
+    _ = try editor.handleKey(.escape);
+    const cursor = editor.cursor();
+    try std.testing.expect(try editor.openTreePath("notes/other.md"));
+    try std.testing.expectEqualStrings("notes", editor.pinProjectRoot());
+    try editor.executeEx("q");
+    try std.testing.expect(!editor.quit_requested);
+    try editor.executeEx("x");
+    try std.testing.expect(!editor.quit_requested);
+    try editor.executeEx("b#");
+    try std.testing.expectEqualStrings("first!", editor.text());
+    try std.testing.expectEqual(cursor, editor.cursor());
+    try std.testing.expect(editor.currentBuffer().modified);
+    try std.testing.expect(try editor.openTreePath("./notes/first.md"));
+    try std.testing.expectEqual(2, editor.buffers.items.len);
+    try std.testing.expectEqual(cursor, editor.cursor());
+    try std.testing.expect(try editor.undo());
+    try std.testing.expectEqualStrings("first", editor.text());
+}
+
+test "vertical motion keeps UTF-8 intact in the next paragraph" {
+    var editor = try Editor.init(std.testing.allocator, std.testing.io, null);
+    defer editor.deinit();
+    try editor.setText("ab\n猫x\nab");
+    for ("lji!") |key| _ = try editor.handleKey(.{ .codepoint = key });
+    try std.testing.expectEqualStrings("ab\n猫!x\nab", editor.text());
 }

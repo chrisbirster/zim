@@ -4,6 +4,7 @@ pub const Name = enum {
     number,
     tabstop,
     expandtab,
+    jkescape,
 };
 
 pub const Value = union(enum) {
@@ -15,12 +16,14 @@ pub const Options = struct {
     number: bool = false,
     tabstop: u16 = 4,
     expandtab: bool = true,
+    jkescape: bool = false,
 
     pub fn get(self: *const Options, name: Name) Value {
         return switch (name) {
             .number => .{ .boolean = self.number },
             .tabstop => .{ .integer = self.tabstop },
             .expandtab => .{ .boolean = self.expandtab },
+            .jkescape => .{ .boolean = self.jkescape },
         };
     }
 
@@ -35,6 +38,10 @@ pub const Options = struct {
                     if (width == 0 or width > 32) return error.InvalidOptionValue;
                     break :blk width;
                 },
+                else => return error.OptionTypeMismatch,
+            },
+            .jkescape => self.jkescape = switch (value) {
+                .boolean => |enabled| enabled,
                 else => return error.OptionTypeMismatch,
             },
             .expandtab => self.expandtab = switch (value) {

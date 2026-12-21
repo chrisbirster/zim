@@ -1,6 +1,7 @@
 const std = @import("std");
 const language = @import("language");
 const buffer_module = @import("buffer.zig");
+const basic_highlights = @import("basic_highlights.zig");
 
 pub const HighlightSpan = language.HighlightSpan;
 pub const Symbol = language.Symbol;
@@ -58,7 +59,10 @@ pub const State = struct {
             return;
         }
 
-        const language_id = self.languageForPath(buffer.path) orelse {
+        const extension = extensionOf(buffer.path orelse "");
+        const spec = self.service.registry.findByExtension(extension);
+        const basic = if (spec == null) basic_highlights.forExtension(extension) else null;
+        const language_id = if (spec) |s| s.id else if (basic) |format| @tagName(format) else {
             _ = self.service.close(@intCast(buffer.id));
             self.removeCache(buffer.id);
             return;
@@ -72,6 +76,20 @@ pub const State = struct {
         }
 
         const service_id: language.BufferId = @intCast(buffer.id);
+        if (basic) |format| {
+            var spans = try basic_highlights.scan(self.allocator, format, buffer.text.items);
+            errdefer spans.deinit();
+            try self.replaceCache(.{
+                .buffer_id = buffer.id,
+                .revision = buffer.revision,
+                .language_id = language_id,
+                .highlights = spans,
+                .folds = .{ .allocator = self.allocator, .items = &.{} },
+                .symbols = .{ .allocator = self.allocator, .items = &.{} },
+            });
+            _ = self.service.close(service_id);
+            return;
+        }
         const service_revision = self.service.revision(service_id);
         const cache_language_matches = if (cache_index) |index|
             std.mem.eql(u8, self.caches.items[index].language_id, language_id)
@@ -115,7 +133,7 @@ pub const State = struct {
         cursor: usize,
         count: usize,
     ) !?ByteRange {
-        if (self.cacheIndex(buffer_id) == null) return null;
+        if (self.service.revision(@intCast(buffer_id)) == null) return null;
         var objects = try self.service.textObjects(self.allocator, @intCast(buffer_id), kind, scope);
         defer objects.deinit();
         if (objects.items.len == 0) return null;
@@ -160,7 +178,7 @@ pub const State = struct {
         cursor: usize,
         count: usize,
     ) !?usize {
-        if (self.cacheIndex(buffer_id) == null) return null;
+        if (self.service.revision(@intCast(buffer_id)) == null) return null;
         var from: u32 = @intCast(@min(cursor, std.math.maxInt(u32)));
         var destination: ?usize = null;
         const repetitions = if (count == 0) 1 else count;
@@ -181,15 +199,18 @@ pub const State = struct {
         var symbols_value = try self.service.symbols(self.allocator, service_id);
         errdefer symbols_value.deinit();
 
-        const replacement = Cache{
+        try self.replaceCache(.{
             .buffer_id = buffer_id,
             .revision = revision_value,
             .language_id = language_id,
             .highlights = highlights_value,
             .folds = folds_value,
             .symbols = symbols_value,
-        };
-        if (self.cacheIndex(buffer_id)) |index| {
+        });
+    }
+
+    fn replaceCache(self: *State, replacement: Cache) !void {
+        if (self.cacheIndex(replacement.buffer_id)) |index| {
             self.caches.items[index].deinit();
             self.caches.items[index] = replacement;
         } else {
@@ -208,14 +229,6 @@ pub const State = struct {
             if (cache.buffer_id == buffer_id) return index;
         }
         return null;
-    }
-
-    fn languageForPath(self: *const State, maybe_path: ?[]const u8) ?[]const u8 {
-        const path = maybe_path orelse return null;
-        const extension = extensionOf(path);
-        if (extension.len == 0) return null;
-        const spec = self.service.registry.findByExtension(extension) orelse return null;
-        return spec.id;
     }
 };
 
@@ -255,6 +268,30 @@ test "bridge syncs revisions and caches structural language data" {
     buffer.markChanged();
     try state.syncBuffer(&buffer, false);
     try std.testing.expectEqual(buffer.revision, state.revision(buffer.id).?);
+}
+
+test "basic highlights replace structural data when a buffer changes format" {
+    const allocator = std.testing.allocator;
+    var buffer = try buffer_module.Buffer.init(allocator, 1, "sample.zig");
+    defer buffer.deinit(allocator);
+    try buffer.setLoadedText(allocator, "const x = 1;");
+    var state = try State.init(allocator);
+    defer state.deinit();
+    try state.syncBuffer(&buffer, true);
+    try buffer.setPath(allocator, "sample.js");
+    try state.syncBuffer(&buffer, false);
+    try std.testing.expectEqual(2, state.highlights(buffer.id).len);
+    try std.testing.expectEqual(0, state.folds(buffer.id).len);
+    try std.testing.expectEqual(0, state.symbols(buffer.id).len);
+    try std.testing.expect(try state.structuralMotion(buffer.id, .function, .next, 0, 1) == null);
+    try std.testing.expect(try state.textObject(buffer.id, .function, .inner, 0, 1) == null);
+    try buffer.text.appendSlice(allocator, "\n// test");
+    buffer.markChanged();
+    try state.syncBuffer(&buffer, false);
+    try std.testing.expectEqualStrings("comment", state.highlights(buffer.id)[2].capture);
+    try buffer.setPath(allocator, "sample.txt");
+    try state.syncBuffer(&buffer, false);
+    try std.testing.expectEqual(0, state.highlights(buffer.id).len);
 }
 
 test "oversized buffers skip structural indexing instead of blocking file open" {

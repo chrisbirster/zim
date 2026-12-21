@@ -15,6 +15,8 @@ pub const Window = struct {
     cursor: usize = 0,
     preferred_column: ?usize = null,
     scroll_line: usize = 0,
+    /// Byte offset of the first visible wrap within scroll_line, recomputed on resize.
+    scroll_wrap: usize = 0,
     viewport_height: usize = 24,
 };
 

@@ -35,6 +35,7 @@ pub const Buffer = struct {
     path: ?[]u8 = null,
     text: std.ArrayList(u8) = .empty,
     modified: bool = false,
+    last_cursor: usize = 0,
     revision: u64 = 0,
     state_id: u64 = 1,
     saved_state_id: u64 = 1,

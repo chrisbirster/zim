@@ -5,6 +5,8 @@ pub const leader: u21 = ' ';
 
 pub const Action = enum {
     explorer,
+    alternate,
+    format,
     pin_add,
     pin_list,
     zen,
@@ -31,6 +33,8 @@ pub const State = struct {
         self.pending = false;
         return switch (cp) {
             'e' => .explorer,
+            'b' => .alternate,
+            'f' => .format,
             'a' => .pin_add,
             'h' => .pin_list,
             'z' => .zen,

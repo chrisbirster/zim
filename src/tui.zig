@@ -34,6 +34,8 @@ const TuiApp = struct {
     leader: default_leader.State = .{},
     pending_ui_action: ?UiAction = null,
     tree_open: bool = false,
+    tree_focused: bool = false,
+    window_pending: bool = false,
 
     fn init(
         allocator: std.mem.Allocator,
@@ -75,6 +77,13 @@ const TuiApp = struct {
             .registry = registry,
         };
         try app.syncFocus();
+        if (editor.project_root != null and editor.currentPath() == null) {
+            app.pending_ui_action = .toggle_tree;
+            try app.applyPendingUiAction();
+        } else {
+            try app.focusEditor();
+        }
+        try app.publishEditorState();
         return app;
     }
 
@@ -106,16 +115,19 @@ const TuiApp = struct {
 
     fn dispatch(self: *TuiApp, incoming: hondo.terminal.input.Event) !hondo.native_view_runtime.DispatchResult {
         try self.syncFocus();
-        const ex_entry = isExEntryEvent(incoming) and self.editor.mode == .normal;
-        const before_buffer_id = self.editor.currentBufferConst().id;
-        const before_path_hash = optionalPathHash(self.editor.currentPath());
         const before = api_observer.capture(self.editor);
+        // A name prompt owns all keys, including Space, Escape and ':'.
+        if (self.tree_focused and editor_view.projectTreePromptActive()) {
+            return self.dispatchTree(incoming, before);
+        }
+        const ex_entry = isExEntryEvent(incoming) and self.editor.mode == .normal;
 
         // Ex entry is a global TUI action. Do not rely on Hondo focus to route
         // ':' from a native tree/dashboard/overlay back into the editor. Close
         // transient editor-owned pickers, enter command-line mode directly in
         // Zig, then publish that state to the Hondo scene.
         if (ex_entry) {
+            self.window_pending = false;
             self.leader.reset();
             if (self.editor.popup.open) self.editor.popupClose();
             if (self.editor.pin_switcher_open) self.editor.closePinSwitcher();
@@ -129,12 +141,16 @@ const TuiApp = struct {
             };
         }
 
-        if (self.tree_open and !self.editor.commandOpen()) {
-            try self.focusTree();
-        }
         const maybe_event = try self.prepareEvent(incoming);
         if (maybe_event == null) {
             try self.applyPendingUiAction();
+            if (self.tree_focused and before.mode == .command_line and !self.editor.commandOpen()) {
+                if (self.editor.popup.open or self.editor.pin_switcher_open or before.buffer_id != self.editor.currentBufferConst().id) {
+                    self.tree_focused = false;
+                } else {
+                    try self.focusTree();
+                }
+            }
             try self.syncFocus();
             try api_observer.emitChanges(self.api, self.editor, before);
             return .{
@@ -143,37 +159,8 @@ const TuiApp = struct {
             };
         }
 
-        if (self.tree_open and !self.editor.commandOpen()) {
-            const tree_handled = switch (maybe_event.?) {
-                .key => |key| try editor_view.dispatchProjectTreeKey(key),
-                else => false,
-            };
-            if (tree_handled) {
-                if (before_buffer_id != self.editor.currentBufferConst().id or
-                    before_path_hash != optionalPathHash(self.editor.currentPath()))
-                {
-                    self.tree_open = false;
-                    try self.runtime.eval(
-                        "globalThis.__zimCloseTree?.();",
-                        "zim-close-tree-after-direct-open.js",
-                    );
-                    try self.registry.sync(self.scene);
-                    try self.syncFocus();
-                }
-                try api_observer.emitChanges(self.api, self.editor, before);
-                return .{
-                    .result = .{ .default_prevented = true },
-                    .path = .native,
-                };
-            }
-
-            // While the explorer owns the keyboard, unknown keys must not fall
-            // through and mutate the editor buffer behind it.
-            try api_observer.emitChanges(self.api, self.editor, before);
-            return .{
-                .result = .{ .default_prevented = true },
-                .path = .native,
-            };
+        if (self.tree_focused and !self.editor.commandOpen()) {
+            return self.dispatchTree(maybe_event.?, before);
         }
 
         const grid = self.renderer.grid();
@@ -188,22 +175,57 @@ const TuiApp = struct {
             grid.height,
         );
         try self.applyPendingUiAction();
-        if (before_buffer_id != self.editor.currentBufferConst().id or
-            before_path_hash != optionalPathHash(self.editor.currentPath()))
-        {
-            self.tree_open = false;
-            try self.runtime.eval(
-                "globalThis.__zimCloseTree?.();",
-                "zim-close-tree-after-open.js",
-            );
+        if (isEscapeEvent(incoming)) {
             try self.registry.sync(self.scene);
-            try self.syncFocus();
-        } else if (isEscapeEvent(incoming)) {
-            try self.registry.sync(self.scene);
+            if (self.tree_focused and !self.editor.commandOpen()) try self.focusTree();
         }
         try self.syncFocus();
         try api_observer.emitChanges(self.api, self.editor, before);
         return result;
+    }
+
+    fn dispatchTree(self: *TuiApp, event: hondo.terminal.input.Event, before: api_observer.Snapshot) !hondo.native_view_runtime.DispatchResult {
+        if (event == .key) {
+            switch (try editor_view.dispatchProjectTreeKey(event.key)) {
+                .opened => {
+                    self.tree_focused = false;
+                    try self.focusEditor();
+                    try self.publishEditorState();
+                },
+                .close => {
+                    self.pending_ui_action = .toggle_tree;
+                    try self.applyPendingUiAction();
+                },
+                .handled => if (event.key == .codepoint and event.key.codepoint == 'r') try self.publishEditorState(),
+                .ignored => {},
+            }
+        }
+        // Unknown tree keys must never edit the buffer behind the explorer.
+        try api_observer.emitChanges(self.api, self.editor, before);
+        return .{ .result = .{ .default_prevented = true }, .path = .native };
+    }
+
+    fn windowKey(self: *TuiApp, key: hondo.terminal.input.Key) !void {
+        self.window_pending = false;
+        self.leader.reset();
+        const cp: u21 = switch (key) {
+            .left => 'h',
+            .right => 'l',
+            .codepoint => |value| value,
+            else => return,
+        };
+        const cycle = cp == 'w' or cp == 0x17;
+        if (self.tree_open and (cp == 'h' or (cycle and !self.tree_focused))) {
+            self.tree_focused = true;
+            try editor_view.revealProjectTreeFile();
+            try self.focusTree();
+        } else if (self.tree_focused and (cp == 'l' or cycle)) {
+            self.tree_focused = false;
+            try self.focusEditor();
+        } else if (!self.tree_focused) {
+            if (cp == 'h') self.editor.previousWindow() else if (cp == 'l' or cycle) self.editor.nextWindow();
+        }
+        try self.publishEditorState();
     }
 
     fn focusEditor(self: *TuiApp) !void {
@@ -230,18 +252,20 @@ const TuiApp = struct {
         switch (action) {
             .toggle_tree => {
                 self.tree_open = !self.tree_open;
+                self.tree_focused = self.tree_open;
                 try self.runtime.eval(
                     "globalThis.__zimToggleTree?.();",
                     "zim-toggle-tree.js",
                 );
             },
-            .toggle_zen => try self.runtime.eval(
-                "globalThis.__zimToggleZen?.();",
-                "zim-toggle-zen.js",
-            ),
+            .toggle_zen => {
+                self.tree_focused = false;
+                try self.runtime.eval("globalThis.__zimToggleZen?.();", "zim-toggle-zen.js");
+            },
         }
         try self.registry.sync(self.scene);
         try self.syncFocus();
+        if (action == .toggle_tree) try self.publishEditorState();
     }
 
     fn dispatchTerminal(self: *TuiApp, event: hondo.terminal.input.Event) !bool {
@@ -279,9 +303,14 @@ const TuiApp = struct {
     }
 
     fn prepareKey(self: *TuiApp, key: hondo.terminal.input.Key) !?hondo.terminal.input.Key {
-        if (key == .escape and self.tree_open and !self.editor.commandOpen()) {
-            self.leader.reset();
-            self.pending_ui_action = .toggle_tree;
+        if (self.window_pending) {
+            try self.windowKey(key);
+            return null;
+        }
+        if (key == .codepoint and key.codepoint == 0x17 and self.editor.mode == .normal and
+            !self.editor.popup.open and !self.editor.pin_switcher_open)
+        {
+            self.window_pending = true;
             return null;
         }
 
@@ -306,12 +335,16 @@ const TuiApp = struct {
                     switch (selected) {
                         .explorer => self.pending_ui_action = .toggle_tree,
                         .zen => self.pending_ui_action = .toggle_zen,
-                        .pin_add => {
-                            try self.queueEx("PinAdd");
-                            return .enter;
-                        },
-                        .pin_list => {
-                            try self.queueEx("PinList");
+                        .alternate, .format, .pin_add, .pin_list => {
+                            self.tree_focused = false;
+                            try self.focusEditor();
+                            try self.queueEx(switch (selected) {
+                                .alternate => "b#",
+                                .format => "format",
+                                .pin_add => "PinAdd",
+                                .pin_list => "PinList",
+                                else => unreachable,
+                            });
                             return .enter;
                         },
                     }
@@ -322,6 +355,7 @@ const TuiApp = struct {
             else => if (self.editor.mode != .normal or self.editor.commandOpen()) self.leader.reset(),
         }
 
+        if (self.tree_focused and !self.editor.commandOpen()) return key;
         return switch (key) {
             .codepoint => |cp| blk: {
                 const buffer_id = self.editor.currentBufferConst().id;
@@ -355,7 +389,8 @@ const TuiApp = struct {
 
         if (std.mem.eql(u8, name, "w") or std.mem.eql(u8, name, "write")) {
             _ = try self.editor.handleKey(.escape);
-            _ = try self.api.writeCurrent(self.editor);
+            if (try self.api.writeCurrent(self.editor) and self.tree_open and !self.tree_focused)
+                try editor_view.revealProjectTreeFile();
             try self.publishEditorState();
             return true;
         }
@@ -380,7 +415,23 @@ const TuiApp = struct {
     }
 
     fn render(self: *TuiApp) !void {
-        try hondo.native_view_renderer.render(self.scene, &self.registry, self.renderer.grid());
+        const grid = self.renderer.grid();
+        try hondo.native_view_renderer.render(self.scene, &self.registry, grid);
+        // Keep live coordinates native. Ordinary motion and insert keystrokes
+        // do not need to serialize the editor state or enter JavaScript.
+        if (grid.height != 0 and grid.width >= 32) {
+            const pos = self.editor.cursorPosition();
+            const ext = std.fs.path.extension(self.editor.currentPath() orelse "");
+            const filetype = if (std.mem.eql(u8, ext, ".md")) "markdown" else if (std.mem.eql(u8, ext, ".js")) "javascript" else if (ext.len > 1) ext[1..] else "";
+            var buf: [96]u8 = undefined;
+            const label = std.fmt.bufPrint(&buf, " {s}{s} {d}:{d} ", .{
+                if (self.editor.currentBufferConst().modified) "[+] " else "", if (filetype.len <= 16) filetype else "", pos.line, pos.column,
+            }) catch "";
+            const width = @min(hondo.cell_grid.displayWidth(label), grid.width / 2);
+            const y = grid.height - 1;
+            const style = (grid.get(grid.width - 1, y) orelse hondo.cell_grid.Cell{}).style;
+            try grid.paintUtf8Styled(grid.width - width, y, label, width, style);
+        }
         try self.paintTerminal();
     }
 
@@ -466,16 +517,6 @@ fn v1InputFeaturesRestoreSequence(allocator: std.mem.Allocator) ![]u8 {
     });
 }
 
-fn optionalPathHash(path: ?[]const u8) u64 {
-    const value = path orelse return 0;
-    var hash: u64 = 0xcbf29ce484222325;
-    for (value) |byte| {
-        hash ^= byte;
-        hash *%= 0x100000001b3;
-    }
-    return hash;
-}
-
 fn notifyWorkspaceSize(
     runtime: *hondo.runtime.Runtime,
     registry: *hondo.native_view.Registry,
@@ -540,20 +581,28 @@ pub fn run(
     try app.attachTerminal(terminal);
     try app.writeFrame();
 
+    var pending_byte: ?u8 = null;
     while (true) {
-        const has_input = try hondo.terminal.wait.readable(terminal_io.stdin_fd, resize_poll_ms);
+        const has_input = pending_byte != null or try hondo.terminal.wait.readable(terminal_io.stdin_fd, resize_poll_ms);
         var should_render = terminal.poll() catch false;
         const resize = size_tracker.poll(terminal_io.stdout_fd) catch null;
         if (resize) |new_size| {
             if (try app.resize(new_size.width, new_size.height)) should_render = true;
         }
         if (!has_input) {
-            if (should_render and terminal.isVisible()) try app.writeFrame();
+            if (should_render) try app.writeFrame();
             continue;
         }
 
-        const event = (try readTerminalEvent(terminal_io.stdin_fd)) orelse break;
-        if (!terminal.isVisible() and isImmediateQuitEvent(event)) break;
+        const jkescape = api.options.jkescape and editor.mode == .insert and !terminal.isVisible() and !editor.popup.open;
+        const event = (try readTerminalEvent(terminal_io.stdin_fd, &pending_byte, jkescape)) orelse break;
+        if (!terminal.isVisible() and !editor_view.projectTreePromptActive() and event == .key and event.key == .ctrl_c) {
+            editor.requestQuit();
+            if (editor.quit_requested) break;
+            try app.publishEditorState();
+            try app.writeFrame();
+            continue;
+        }
         if (terminal.isVisible()) {
             _ = try app.dispatchTerminal(event);
         } else {
@@ -565,8 +614,18 @@ pub fn run(
     return 0;
 }
 
-fn readTerminalEvent(fd: c_int) !?hondo.terminal.input.Event {
-    const first = (try terminal_io.readByte(fd)) orelse return null;
+fn readTerminalEvent(fd: c_int, pending_byte: *?u8, jkescape: bool) !?hondo.terminal.input.Event {
+    const first = pending_byte.* orelse (try terminal_io.readByte(fd)) orelse return null;
+    pending_byte.* = null;
+    // A failed chord must replay its lookahead, including the first byte of
+    // a multibyte character. Never swallow the ':' of a fast Esc :w sequence.
+    if (jkescape and first == 'j' and try hondo.terminal.wait.readable(fd, 300)) {
+        pending_byte.* = try terminal_io.readByte(fd);
+        if (pending_byte.* == 'k') {
+            pending_byte.* = null;
+            return .{ .key = .escape };
+        }
+    }
     var bytes: [64]u8 = undefined;
     bytes[0] = first;
     var len: usize = 1;
@@ -577,7 +636,10 @@ fn readTerminalEvent(fd: c_int) !?hondo.terminal.input.Event {
         }
         bytes[len] = (try terminal_io.readByte(fd)) orelse return .{ .key = .escape };
         len += 1;
-        if (bytes[1] != '[') return .{ .key = .escape };
+        if (bytes[1] != '[') {
+            pending_byte.* = bytes[1];
+            return .{ .key = .escape };
+        }
         while (len < bytes.len) {
             if (len >= 3) {
                 if (decodeCsiUEvent(bytes[0..len])) |event| return event;
@@ -654,16 +716,6 @@ fn isExEntryEvent(event: hondo.terminal.input.Event) bool {
 fn isEscapeEvent(event: hondo.terminal.input.Event) bool {
     return switch (event) {
         .key => |key| key == .escape,
-        else => false,
-    };
-}
-
-fn isImmediateQuitEvent(event: hondo.terminal.input.Event) bool {
-    return switch (event) {
-        .key => |key| switch (key) {
-            .ctrl_c => true,
-            else => false,
-        },
         else => false,
     };
 }
@@ -982,4 +1034,56 @@ test "plugin popup and completion popup render in Hondo while keys stay native" 
     try std.testing.expectEqual(hondo.native_view_runtime.DispatchPath.native, accepted.path);
     try std.testing.expectEqualStrings("value()x", editor.text());
     try std.testing.expect(!editor.popup.open);
+}
+
+test "directory startup, literal tree add, editor handoff and native status survive resize" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var editor = try editor_module.Editor.init(alloc, io, root);
+    defer editor.deinit();
+    try editor.loadInitial();
+    var api = api_module.Api.init(alloc);
+    defer api.deinit();
+    var app = try TuiApp.init(alloc, &editor, &api, 153, 37);
+    defer app.deinit();
+    try std.testing.expect(app.tree_open and app.tree_focused);
+    for ("aabort") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    _ = try app.dispatch(.{ .key = .escape });
+    try std.testing.expect(!editor_view.projectTreePromptActive() and app.tree_focused);
+    for ("a21 e.md") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    _ = try app.dispatch(.{ .key = .enter });
+    try std.testing.expect(app.tree_open and !app.tree_focused);
+    try std.testing.expectEqualStrings("21 e.md", std.fs.path.basename(editor.currentPath().?));
+    for ("ihello reference compareReference") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    try app.render();
+    const status = try app.renderer.grid().rowUtf8(alloc, 36);
+    defer alloc.free(status);
+    try std.testing.expect(std.mem.indexOf(u8, status, "INSERT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, status, "[+] markdown 1:33") != null);
+    _ = try app.dispatch(.{ .key = .escape });
+    try std.testing.expect(app.tree_open and !app.tree_focused);
+    try sendLeader(&app, 'e');
+    try std.testing.expect(!app.tree_open);
+    _ = try app.resize(90, 18);
+    for ("gg/reference") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    try app.render();
+    const prompt = try app.renderer.grid().rowUtf8(alloc, 16);
+    defer alloc.free(prompt);
+    const count = try app.renderer.grid().rowUtf8(alloc, 17);
+    defer alloc.free(count);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "/reference") != null);
+    try std.testing.expect(std.mem.indexOf(u8, count, "[1/2]") != null);
+    _ = try app.dispatch(.{ .key = .enter });
+    try sendLeader(&app, 'e');
+    _ = try app.dispatch(.{ .key = .enter });
+    try std.testing.expect(!app.tree_focused);
+    for ("\x17h") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    try std.testing.expect(app.tree_focused);
+    for ("\x17l") |key| _ = try app.dispatch(.{ .key = .{ .codepoint = key } });
+    try std.testing.expect(!app.tree_focused);
+    try std.testing.expectEqualStrings("hello reference compareReference", editor.text());
 }
